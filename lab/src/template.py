@@ -55,6 +55,18 @@ def build_run_manifest(
     }
 
 
+def _load_chunks(file_name: str) -> List[Dict[str, Any]]:
+    """Read a raw-data JSON corpus and attach chunk_hash (content fingerprint) to every chunk."""
+    rows = json.loads((RAW_DATA_DIR / file_name).read_text(encoding="utf-8"))
+    for r in rows:
+        r["chunk_hash"] = compute_chunk_hash(r["text"])
+    return rows
+
+
+def _base_dir(warehouse_dir: Optional[Path]) -> Path:
+    return Path(warehouse_dir) if warehouse_dir is not None else Path(tempfile.mkdtemp(prefix="lab19_"))
+
+
 def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any]:
     """TODO 2: Reconstruct the exact historical index input of an older agent answer
     using `run_manifest.json` after the policy corpus has been updated to v2.
@@ -79,16 +91,36 @@ def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any
         - historical_chunk_hashes: List[str]
         - read_did_not_rollback: bool
     """
-    _ = warehouse_dir
+    base_dir = _base_dir(warehouse_dir)
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
+
+    snap_v1, _ = table.append_rows(_load_chunks("logix_corpus_v1.json"))
+
+    manifest_path = base_dir / "run_manifest.json"
+    manifest = build_run_manifest("run-20261202-1610-001", "logix.policy_chunks", snap_v1)
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    snap_v2 = table.replace_rows_by_key(_load_chunks("logix_corpus_v2_update.json"), key_field="chunk_id")
+
+    # Re-read the manifest from disk: the proof must rely on the persisted contract, not memory.
+    loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    historical_rows = table.read_rows(snapshot_id=loaded_manifest["snapshot_id"])
+    latest_rows = table.read_rows()
+
+    def cod_text(rows: List[Dict[str, Any]]) -> str:
+        return next(r["text"] for r in rows if r["chunk_id"] == "CHUNK-COD-01A")
+
+    current = table.current_snapshot_id
     return {
-        "manifest_path": "",
-        "snap_v1": 0,
-        "snap_v2": 0,
-        "current_snapshot_after_time_travel": -1,
-        "historical_cod_text": "",
-        "latest_cod_text": "",
-        "historical_chunk_hashes": [],
-        "read_did_not_rollback": False,
+        "manifest_path": str(manifest_path),
+        "snap_v1": snap_v1,
+        "snap_v2": snap_v2,
+        "current_snapshot_after_time_travel": current,
+        "historical_cod_text": cod_text(historical_rows),
+        "latest_cod_text": cod_text(latest_rows),
+        "historical_chunk_hashes": [r["chunk_hash"] for r in historical_rows],
+        "read_did_not_rollback": current == snap_v2,
     }
 
 
