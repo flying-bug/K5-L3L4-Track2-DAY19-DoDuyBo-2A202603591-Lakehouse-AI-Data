@@ -340,13 +340,22 @@ def run_v2_to_v3_upgrade_drill(warehouse_dir: Optional[Path] = None) -> Dict[str
     perform a logical delete (writing a JSON sidecar simulating a deletion vector) creating snap_v3,
     and verify Time Travel works across BOTH v2 and v3 snapshots.
     """
-    _ = warehouse_dir
+    base_dir = _base_dir(warehouse_dir)
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_v2_to_v3", format_version=2)
+    snap_v2, _ = table.append_rows(_load_chunks("logix_corpus_v1.json"))
+
+    table.upgrade_to_v3()
+    snap_v3 = table.logical_delete(["CHUNK-SLA-04B"])  # v3: delete writes a DV sidecar, not a rewrite
+
+    rows_v2 = table.read_rows(snapshot_id=snap_v2)
+    rows_v3 = table.read_rows(snapshot_id=snap_v3)
     return {
-        "format_version_after_upgrade": 2,
-        "v2_snapshot_count": 0,
-        "v3_snapshot_count": 0,
-        "puffin_dv_created": False,
-        "row_ids_present": False,
+        "format_version_after_upgrade": table.format_version,
+        "v2_snapshot_count": len(rows_v2),
+        "v3_snapshot_count": len(rows_v3),
+        "puffin_dv_created": any(base_dir.rglob("puffin/dv-*.json")),
+        "row_ids_present": bool(rows_v3) and all("_row_id" in r for r in rows_v3),
     }
 
 
